@@ -214,7 +214,10 @@ def test_duplikat_dokladny_wewnatrz_wariantu_z_sufiksem_wskazuje_na_baze() -> No
     assert decisions[2].canonical_sku == "BI-10099"
     assert decisions[3].is_canonical is False
     assert decisions[3].canonical_sku == "BI-10099"
-    assert decisions[3].reason == "exact_duplicate_sku"
+    # Wiersz jest jednoczesnie powtorzeniem numeru i wariantem scalonym z baza —
+    # uzasadnienie musi nazwac oba fakty, bo sama etykieta "exact_duplicate_sku"
+    # obok canonical_sku wskazujacego na INNY numer czytalaby sie jak sprzecznosc.
+    assert decisions[3].reason == "exact_duplicate_sku + suffix_variant scalony z BI-10099"
 
 
 def test_funkcja_nie_modyfikuje_wejscia_i_jest_deterministyczna() -> None:
