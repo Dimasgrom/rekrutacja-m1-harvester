@@ -23,8 +23,13 @@ class Base(DeclarativeBase):
 class Product(Base):
     __tablename__ = "products"
 
-    sku: Mapped[str] = mapped_column(String(32), primary_key=True)
-    source_row: Mapped[int] = mapped_column(Integer)
+    # Klucz surogatowy, bo `sku` NIE jest unikalny w zrodle — 10 numerow
+    # katalogowych wystepuje dwa razy. Obie kopie zostaja w bazie, rozstrzyga je
+    # dopiero `is_canonical` (patrz dedup.py).
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    sku: Mapped[str] = mapped_column(String(32), index=True)
+    #: numer wiersza w pliku zrodlowym (1 = pierwszy wiersz danych)
+    source_row: Mapped[int] = mapped_column(Integer, unique=True)
 
     # --- surowe wartosci ze zrodla (audyt) ---
     name_raw: Mapped[str] = mapped_column(Text)
