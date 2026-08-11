@@ -25,22 +25,26 @@ SKU_RE = re.compile(r"^[A-Z]{2}-\d{5}$")
 
 #: Ksztalt numeru PRZED naprawa: prefiks juz musi byc poprawny (patrz `resolve_sku`),
 #: czesc numeryczna ma 5 znakow, ale niekoniecznie samych cyfr.
-RAW_SKU_RE = re.compile(r"^([A-Z]{2})-(.{5})$")
+#: Prefiks dopuszczamy w dowolnej wielkosci liter i podnosimy do wersalikow —
+#: to nazwa producenta, wiec 'no-10316' i 'NO-10316' to ten sam numer. Czesci
+#: numerycznej NIE ruszamy, bo tam wielkosc litery jest przedmiotem naprawy.
+RAW_SKU_RE = re.compile(r"^([A-Za-z]{2})-(.{5})$")
 
 #: Znaki mylone wizualnie -> cyfry, na ktore mogly zostac zle przepisane/rozpoznane.
 #: Wartosc jest krotka, a nie pojedynczym znakiem, bo jeden glif potrafi byc
 #: niejednoznaczny (rozne silniki OCR czytaja go rozne); `resolve_sku` musi umiec
 #: taka niejednoznacznosc wykryc i odmowic naprawy, zamiast wybrac pierwszy wariant.
+#: Klucze sa MALYMI literami, a wyszukiwanie idzie po `char.lower()`. Powod: czesc
+#: numeryczna numeru katalogowego sklada sie wylacznie z cyfr, wiec litera jest tam
+#: zawsze bledem, a jej wielkosc nie niesie zadnej informacji o zamierzonej cyfrze.
+#: Wersja rozrozniajaca wielkosc liter naprawiala 'NO-103l6', ale nie 'NO-103L6' —
+#: te sama literowke od tego samego czlowieka, tylko z wcisnietym Shiftem.
 CONFUSABLE_DIGITS: dict[str, tuple[str, ...]] = {
     "l": ("1",),
-    "I": ("1",),
     "i": ("1",),
-    "O": ("0",),
     "o": ("0",),
-    "S": ("5",),
     "s": ("5",),
-    "B": ("8",),
-    "Z": ("2",),
+    "b": ("8",),
     "z": ("2",),
     "g": ("9",),
     "q": ("9",),
@@ -116,20 +120,26 @@ def resolve_sku(sku_raw: str, known_skus: set[str]) -> tuple[str | None, str, st
 
     Dlatego naprawa jest zawezona do modelu konkretnej przyczyny bledu (OCR /
     przepisanie numeru ze strony producenta): podmieniamy wylacznie znaki mylone
-    wizualnie (l/I/i->1, O/o->0, S/s->5, B->8, Z/z->2, g/q->9) i wylacznie w
-    czesci numerycznej. Do tego wymagamy JEDNOZNACZNOSCI — jesli po naprawie
+    wizualnie (l/i->1, o->0, s->5, b->8, z->2, g/q->9, bez wzgledu na wielkosc
+    litery — czesc numeryczna sklada sie z samych cyfr, wiec litera jest tam
+    zawsze bledem) i wylacznie w czesci numerycznej. Do tego wymagamy JEDNOZNACZNOSCI — jesli po naprawie
     pasuje wiecej niz jeden numer z katalogu, zostawiamy pozycje nierozstrzygnieta.
     Prefiks producenta (2 litery przed myslnikiem) nie jest naprawiany w ogole,
     bo koduje producenta: pomylka na prefiksie przypisalaby produkt do cudzej
     oferty, a to blad kategorii ciezszy niz zly numer u wlasciwego producenta.
     """
     sku = sku_raw.strip()
+    shape = RAW_SKU_RE.match(sku)
+    if shape is not None:
+        # Prefiks ujednolicamy PRZED sprawdzeniem trafienia wprost, inaczej
+        # 'no-10316' poszloby sciezka naprawy i zostalo opisane jako literowka,
+        # choc jest to po prostu ten sam numer napisany malymi literami.
+        sku = f"{shape.group(1).upper()}-{shape.group(2)}"
 
     # 1. Trafienie wprost — zaden domysl nie jest potrzebny ani dozwolony.
     if sku in known_skus:
         return sku, "exact", f"Numer '{sku}' wystepuje w katalogu wprost."
 
-    shape = RAW_SKU_RE.match(sku)
     if shape is None:
         return (
             None,
@@ -140,7 +150,9 @@ def resolve_sku(sku_raw: str, known_skus: set[str]) -> tuple[str | None, str, st
             f"wyjasnic pomyleniem znakow.",
         )
 
-    prefix, raw_digits = shape.group(1), shape.group(2)
+    # Prefiks podnosimy do wersalikow (to nazwa producenta), czesc numeryczna zostaje
+    # doslownie — to ona jest przedmiotem naprawy.
+    prefix, raw_digits = shape.group(1).upper(), shape.group(2)
 
     # 2. Naprawa ograniczona do czesci numerycznej i do znakow mylonych wizualnie.
     candidates = _repair_candidates(prefix, raw_digits)
@@ -166,8 +178,13 @@ def resolve_sku(sku_raw: str, known_skus: set[str]) -> tuple[str | None, str, st
             f"opis producenta do niewlasciwego produktu.",
         )
 
-    # `candidates` zawiera tez wariant bez zmian, stad porownanie do 1.
-    if len(candidates) <= 1:
+    # O tresci notatki decyduje to, czy w numerze BYLY znaki mylone wizualnie —
+    # a nie liczba wygenerowanych kandydatow. Te dwie rzeczy sie rozjezdzaja:
+    # dla 'NO-1O5O0' obie litery 'O' sa mylone wizualnie, ale wariant bez zmian
+    # odpada na SKU_RE, wiec kandydat zostaje jeden i notatka twierdzilaby
+    # nieprawde, ze literowek nie bylo.
+    swapped = [char for char in raw_digits if char.lower() in CONFUSABLE_DIGITS]
+    if not swapped:
         return (
             None,
             "unmatched",
@@ -193,7 +210,9 @@ def _repair_candidates(prefix: str, raw_digits: str) -> set[str]:
     literowki w jednym numerze. Odrzucamy warianty, ktore nadal nie sa poprawnym
     SKU, bo tylko takie moga cokolwiek trafic w katalogu.
     """
-    per_position = [sorted({char, *CONFUSABLE_DIGITS.get(char, ())}) for char in raw_digits]
+    per_position = [
+        sorted({char, *CONFUSABLE_DIGITS.get(char.lower(), ())}) for char in raw_digits
+    ]
 
     candidates: set[str] = set()
     for combo in product(*per_position):
