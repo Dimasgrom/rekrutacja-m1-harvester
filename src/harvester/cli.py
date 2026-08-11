@@ -17,7 +17,7 @@ import sys
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy.exc import OperationalError
+from sqlalchemy.exc import OperationalError, ProgrammingError
 
 from harvester import db
 
@@ -59,9 +59,24 @@ _LABEL_WIDTH = 46
 # --------------------------------------------------------------------------- #
 
 
+def _positive_int(value: str) -> int:
+    """Typ argparse: odrzuca 0 i liczby ujemne juz na poziomie parsowania flag."""
+    number = int(value)
+    if number < 1:
+        raise argparse.ArgumentTypeError(f"oczekiwano liczby dodatniej, otrzymano {value}")
+    return number
+
+
 def _fmt_price(price: Decimal | None) -> str:
     """Cena zawsze z dwoma miejscami; brak ceny nazywamy wprost, nie zerem."""
     return f"{price:.2f} PLN" if price is not None else "brak ceny"
+
+
+def _fmt_pack(size: int | None, unit: str | None) -> str:
+    """Wielkosc opakowania razem z jednostka — sama liczba nie mowi nic."""
+    if size is None:
+        return "-"
+    return f"{size} {unit}" if unit else str(size)
 
 
 def _fmt_optional(value: object) -> str:
@@ -114,6 +129,13 @@ def cmd_ingest() -> int:
     with db.session_scope() as session:
         report = ingest.ingest_catalog(session)
     _print_report("Import katalogu CSV", report)
+    # `ingest` przeladowuje tabele produktow w calosci, wiec kasuje przy okazji
+    # wzbogacenie od producenta i wektory. Bez tego ostrzezenia wyszukiwarka po
+    # samym `ingest` po cichu przestaje cokolwiek znajdowac.
+    print(
+        "\nUwaga: pelne przeladowanie skasowalo wzbogacenie i indeks semantyczny.\n"
+        "Uruchom `harvester harvest` i `harvester index` (albo od razu `harvester all`)."
+    )
     return 0
 
 
@@ -197,6 +219,7 @@ def cmd_search(
                     "manufacturer": hit.manufacturer,
                     "category": hit.category,
                     "pack_size": hit.pack_size,
+                    "pack_unit": hit.pack_unit,
                     # Cena jako string, a nie float: to kwota, a JSON-owy float
                     # potrafi zrobic z 2337.00 cos w rodzaju 2336.9999999999995.
                     "price_pln": str(hit.price_pln) if hit.price_pln is not None else None,
@@ -302,7 +325,7 @@ def _print_hits(
         print(
             f"   producent: {_fmt_optional(hit.manufacturer)}"
             f" | kategoria: {_fmt_optional(hit.category)}"
-            f" | opakowanie: {_fmt_optional(hit.pack_size)}"
+            f" | opakowanie: {_fmt_pack(hit.pack_size, hit.pack_unit)}"
             f" | cena: {_fmt_price(hit.price_pln)}"
         )
         print(f"   score {hit.score:.3f}  match: {hit.match_type}")
@@ -354,7 +377,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     search_cmd.add_argument("-c", "--category", default=None, help="filtr po kategorii")
     search_cmd.add_argument(
-        "-n", "--limit", type=int, default=10, help="maksymalna liczba wynikow (domyslnie 10)"
+        "-n",
+        "--limit",
+        type=_positive_int,
+        default=10,
+        help="maksymalna liczba wynikow (domyslnie 10)",
     )
     search_cmd.add_argument(
         "--json", action="store_true", dest="as_json", help="wynik jako JSON"
@@ -399,6 +426,18 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         return _dispatch(args)
+    except ProgrammingError as exc:
+        # Baza stoi, ale schematu nie ma — czyli ktos pominal `init-db`. To inny
+        # blad niz brak polaczenia i zasluguje na inna instrukcje, zamiast na
+        # 66-liniowy stack trace SQLAlchemy.
+        if "UndefinedTable" not in type(exc.orig).__name__:
+            raise
+        print(
+            "Tabele nie istnieja. Uruchom `harvester init-db` "
+            "(albo `harvester all`, ktore robi caly przebieg od zera).",
+            file=sys.stderr,
+        )
+        return 2
     except OperationalError:
         # Najczestszy blad przy pierwszym uruchomieniu to niewystartowany Postgres.
         # Stack trace SQLAlchemy nie mowi o tym wprost, wiec tlumaczymy go na instrukcje.

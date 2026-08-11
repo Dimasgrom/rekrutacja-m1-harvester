@@ -75,6 +75,7 @@ class SearchHitOut(BaseModel):
     manufacturer: str
     category: str | None
     pack_size: int | None
+    pack_unit: str | None
     price_pln: Decimal | None
     score: float
     #: sku_exact | sku_repaired | semantic
@@ -108,6 +109,7 @@ class ProductOut(BaseModel):
     #: mapped | inferred_from_name | unknown — skad wzielismy kategorie
     category_source: str
     pack_size: int | None
+    pack_unit: str | None
     #: jednostka opakowania w postaci surowej i BEZ interpretacji: w tym zrodle
     #: bywa fizycznie niemozliwa ("50 kg" probowek), wiec wiarygodna jest tylko liczba
     pack_unit_raw: str | None
