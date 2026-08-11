@@ -21,6 +21,7 @@ from decimal import Decimal
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from harvester.dedup import SKU_SUFFIX_SHAPE
 from harvester.embeddings import embed_query
 from harvester.manufacturer import resolve_sku
 from harvester.models import Product
@@ -36,14 +37,30 @@ W_LEXICAL = 0.20
 W_ENRICHMENT = 0.05
 
 # Ile pozycji pobrac z bazy przed rescoringiem. Rescoring moze tylko przestawic to,
-# co dostal — wiec pula kandydatow musi byc wyrazenie szersza niz `limit`.
+# co dostal — wiec pula kandydatow musi byc szersza niz `limit`.
 CANDIDATE_OVERFETCH = 10
 MIN_CANDIDATES = 50
+
+# Ponizej tego progu nie obcinamy w ogole: przeliczamy score hybrydowy dla calego
+# zbioru spelniajacego filtry. Pierwsza wersja poprawki brala max(limit*10, 50) = 100
+# kandydatow przy 214 pozycjach kanonicznych, wiec wiersz z pelnym pokryciem
+# leksykalnym nadal mogl wypasc przed rescoringiem (realny przypadek: zapytanie
+# "dNTP" gubilo jeden z pieciu produktow "dNTP Mix 10mM"). Przy katalogu tej
+# wielkosci pelny rescoring kosztuje ulamek sekundy, a odcinanie kosztuje trafnosc.
+FULL_RESCORE_MAX = 5000
 
 # Zapytanie "wyglada jak SKU". Myslnik jest opcjonalny, bo ludzie przepisuja numery
 # bez niego; czesc znakowa dopuszcza litery, zeby zlapac literowki typu "NO-103l6"
 # (mala litera "l" zamiast jedynki) i oddac je do naprawy w sciezce 2.
-SKU_PATTERN = re.compile(r"^[A-Za-z]{2}-?[0-9A-Za-z]{5}$")
+#
+# Koncowy sufiks jest OBOWIAZKOWY w tym wzorcu, mimo ze wyglada na szczegol:
+# bez niego 'PO-10093A', 'CH-10248A', 'BI-10220-1' i 'BI-10282-1' nie przechodzily
+# do zadnej sciezki SKU, a sciezka semantyczna filtruje po `is_canonical` — te
+# cztery numery sa niekanoniczne, wiec byly nieosiagalne z wyszukiwarki jakakolwiek
+# droga i zapytanie o nie zwracalo przypadkowy produkt. Ksztalt sufiksu jest ten
+# sam, ktory rozpoznaje `dedup.SUFFIX_RE`; importujemy go stamtad, zeby oba moduly
+# nie mogly znowu rozjechac sie w ocenie tego, co jest numerem katalogowym.
+SKU_PATTERN = re.compile(rf"^[A-Za-z]{{2}}-?[0-9A-Za-z]{{5}}(?:{SKU_SUFFIX_SHAPE})?$", re.IGNORECASE)
 
 # Tokeny krotsze niz 3 znaki (spojniki, "ml", "x") wnosza szum, a nie sygnal.
 MIN_TOKEN_LEN = 3
@@ -57,6 +74,7 @@ class SearchHit:
     manufacturer: str
     category: str | None
     pack_size: int | None
+    pack_unit: str | None
     price_pln: Decimal | None
     score: float
     #: sku_exact | sku_repaired | semantic
@@ -188,6 +206,7 @@ def _hit_from_sku_match(
         manufacturer=product.manufacturer,
         category=product.category,
         pack_size=product.pack_size,
+        pack_unit=product.pack_unit,
         price_pln=product.price_pln,
         score=score,
         match_type=match_type,
@@ -267,8 +286,12 @@ def _search_semantic(
     # a skladowa leksykalna potrafi wciagnac na czolo pozycje z dalszego miejsca tego rankingu.
     # Realny przypadek z tych danych: dla zapytania "probowki" z filtrem BioPrime cosinus
     # stawia "Koncowki do pipet" przed "Probowki Eppendorf"; dopiero rescoring to prostuje.
-    # Gdyby baza obcinala wynik do `limit`, wlasciwe produkty nigdy nie trafilyby do rescoringu.
-    stmt = stmt.order_by(distance).limit(max(limit * CANDIDATE_OVERFETCH, MIN_CANDIDATES))
+    stmt = stmt.order_by(distance)
+    eligible = session.scalar(
+        select(func.count()).select_from(stmt.subquery())
+    )
+    if eligible is not None and eligible > FULL_RESCORE_MAX:
+        stmt = stmt.limit(max(limit * CANDIDATE_OVERFETCH, MIN_CANDIDATES))
 
     query_tokens = _tokenize(query)
     weights = {"cosine": W_COSINE, "lexical": W_LEXICAL, "enrichment": W_ENRICHMENT}
@@ -305,6 +328,7 @@ def _search_semantic(
                 manufacturer=product.manufacturer,
                 category=product.category,
                 pack_size=product.pack_size,
+                pack_unit=product.pack_unit,
                 price_pln=product.price_pln,
                 score=round(score, 4),
                 match_type="semantic",
@@ -344,6 +368,12 @@ def search(
     wyszukiwanie semantyczne; przy trafieniu po numerze katalogowym sa tylko komentowane
     w uzasadnieniu (patrz `_filter_warnings`).
     """
+    # Walidacja siedzi tutaj, a nie w interfejsach, zeby CLI i HTTP nie mogly sie
+    # rozjechac: `--limit 0` udawal brak trafien, a `--limit -5` zwracal 45 wynikow,
+    # bo ujemny LIMIT w Postgresie jest ignorowany.
+    if limit < 1:
+        raise ValueError(f"limit musi byc dodatni, otrzymano {limit}")
+
     query = (query or "").strip()
     if not query:
         return []
@@ -376,7 +406,9 @@ def search(
                     score=0.95,
                     match_type="sku_repaired",
                     lead=(
-                        f"numer katalogowy '{query.upper()}' poprawiono na {product.sku} "
+                        # Cytujemy to, co uzytkownik faktycznie wpisal — podniesienie
+                        # do wersalikow ukrywaloby wlasnie ten znak, ktory byl bledem.
+                        f"numer katalogowy '{query.strip()}' poprawiono na {product.sku} "
                         "i dopasowano do katalogu"
                     ),
                     resolve_note=note,

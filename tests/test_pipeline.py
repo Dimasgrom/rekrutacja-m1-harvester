@@ -148,6 +148,85 @@ def test_szukanie_semantyczne_zwraca_uzasadnienie(session):
         assert "cosine" in trafienie.signals
 
 
+def test_raport_zgadza_sie_ze_stanem_bazy(session):
+    # `build_report` liczy po innej strukturze niz `ingest_catalog` (wiersze z bazy,
+    # nie z CSV) i przez to potrafi sie z nim rozjechac — dlatego sprawdzamy oba naraz.
+    raport = ingest.build_report(session)
+    assert raport["products_total"] == 228
+    assert raport["canonical"] == 214
+    assert raport["exact_duplicates"] == 10
+    assert raport["suffix_variants_merged"] == 4
+    assert raport["suffix_variants_kept"] == 0
+    assert raport["categories_inferred"] == 46
+    assert len(raport["dedup_decisions"]) == 14
+    assert len(raport["unmatched_items"]) == 2
+
+
+def test_wyszukiwanie_po_niekanonicznym_numerze_mowi_o_duplikacie(session):
+    # Te cztery numery byly wczesniej nieosiagalne zadna sciezka: wzorzec SKU ich nie
+    # przepuszczal, a sciezka semantyczna filtruje po is_canonical.
+    for sku, kanoniczny in [
+        ("PO-10093A", "PO-10093"),
+        ("CH-10248A", "CH-10248"),
+        ("BI-10220-1", "BI-10220"),
+        ("BI-10282-1", "BI-10282"),
+    ]:
+        wyniki = search.search(session, sku)
+        assert len(wyniki) == 1
+        assert wyniki[0].sku == sku
+        assert wyniki[0].match_type == "sku_exact"
+        assert kanoniczny in wyniki[0].explanation
+
+
+def test_literowka_w_numerze_dziala_bez_wzgledu_na_wielkosc_liter(session):
+    for zapytanie in ["NO-103l6", "no-103l6", "NO-103L6", "no-103L6"]:
+        wyniki = search.search(session, zapytanie)
+        assert len(wyniki) == 1, zapytanie
+        assert wyniki[0].sku == "NO-10316", zapytanie
+        assert wyniki[0].match_type == "sku_repaired", zapytanie
+
+
+def test_kazdy_numer_katalogowy_jest_osiagalny_po_sku(session):
+    # Regresja na cala baze: zaden numer z katalogu nie moze wpasc do sciezki
+    # semantycznej i zwrocic przypadkowego produktu.
+    skus = session.scalars(select(Product.sku).distinct()).all()
+    for sku in skus:
+        wyniki = search.search(session, sku, limit=1)
+        assert wyniki and wyniki[0].sku == sku, sku
+        assert wyniki[0].match_type == "sku_exact", sku
+
+
+def test_limit_musi_byc_dodatni(session):
+    for zly in (0, -5):
+        with pytest.raises(ValueError):
+            search.search(session, "probowki", limit=zly)
+
+
+def test_jednostka_niewiarygodna_tylko_tam_gdzie_naprawde_jest(session):
+    # 25 litrow chloroformu jest poprawne; 50 kg probowek nie.
+    chloroform = session.scalar(
+        select(Product).where(Product.sku == "BI-10291", Product.is_canonical.is_(True))
+    )
+    assert not any(n.startswith("pack_unit_implausible") for n in chloroform.notes)
+
+    probowki = session.scalar(
+        select(Product).where(Product.sku == "BI-10137", Product.is_canonical.is_(True))
+    )
+    assert any(n.startswith("pack_unit_implausible") for n in probowki.notes)
+
+
+def test_rodzina_liczaca_sprowadzona_do_jednego_zapisu(session):
+    # szt / x / rxn / reactions / -pack / test. to szesc zapisow tej samej rzeczy.
+    zestawy = session.scalars(
+        select(Product).where(
+            Product.category.in_(["Odczynniki PCR", "Izolacja kwasow nukleinowych"]),
+            Product.pack_unit.is_not(None),
+        )
+    ).all()
+    assert zestawy
+    assert {p.pack_unit for p in zestawy} == {"szt"}
+
+
 def test_filtr_zawezanie_wynikow(session):
     wyniki = search.search(session, "probowki", manufacturer="BioPrime", limit=10)
     assert wyniki

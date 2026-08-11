@@ -18,9 +18,21 @@ from dataclasses import dataclass
 from typing import Any
 
 #: Sufiks near-duplikatu: litera (PO-10093A) albo myslnik z liczba (BI-10220-1).
+#: Wydzielony ze wzorca po to, zeby `search` mogl go zaimportowac zamiast trzymac
+#: wlasna kopie — jedno miejsce decyduje o tym, co jest wariantem numeru
+#: katalogowego. Rozjazd tych dwoch definicji sprawil, ze wyszukiwarka nie
+#: znajdowala zadnego z czterech wariantow z sufiksem.
+SKU_SUFFIX_SHAPE = r"[A-Z]|-\d+"
+
+#: Prefiksy uzasadnien. Sa czescia kontraktu tego modulu: raporty licza po nich
+#: decyzje, zamiast wnioskowac je ponownie z ksztaltu numeru katalogowego.
+REASON_EXACT_DUPLICATE = "exact_duplicate_sku"
+REASON_SUFFIX_MERGED = "suffix_variant:"
+REASON_SUFFIX_KEPT = "suffix_variant_kept:"
+
 #: Baza to pelny, poprawny format SKU `^[A-Z]{2}-\d{5}$`, wiec sama baza nigdy nie
 #: pasuje do tego wzorca — dzieki temu nie ma lancuchow "wariant wariantu".
-SUFFIX_RE = re.compile(r"^(?P<base>[A-Z]{2}-\d{5})(?P<suffix>[A-Z]|-\d+)$")
+SUFFIX_RE = re.compile(rf"^(?P<base>[A-Z]{{2}}-\d{{5}})(?P<suffix>{SKU_SUFFIX_SHAPE})$")
 
 #: Pola porownywane przy near-duplikacie. Swiadomie NIE porownujemy kategorii ani
 #: atrybutow: kategoria bywa pusta i dopiero zgadywana z nazwy, a atrybuty to
@@ -109,7 +121,7 @@ def resolve_duplicates(rows: list[dict]) -> list[DedupDecision]:
 
         if not differing:
             merged_into[sku] = base
-            suffix_reason[sku] = "suffix_variant: zgodne name+manufacturer+price+pack"
+            suffix_reason[sku] = f"{REASON_SUFFIX_MERGED} zgodne name+manufacturer+price+pack"
             suffix_confidence[sku] = 1.0
         else:
             # Sufiks moze oznaczac realny wariant produktu (inna wielkosc fasowania,
@@ -117,7 +129,7 @@ def resolve_duplicates(rows: list[dict]) -> list[DedupDecision]:
             # NIE scalamy. Zostawiamy wiersz kanonicznym i zapisujemy, co sie rozni,
             # zeby czlowiek mogl to rozstrzygnac recznie.
             agreed = len(COMPARED_FIELDS) - len(differing)
-            suffix_reason[sku] = f"suffix_variant_kept: rozni sie {', '.join(differing)}"
+            suffix_reason[sku] = f"{REASON_SUFFIX_KEPT} rozni sie {', '.join(differing)}"
             suffix_confidence[sku] = round(agreed / len(COMPARED_FIELDS), 4)
 
     # --- REGULA 1 + zlozenie wynikow ---
@@ -143,13 +155,21 @@ def resolve_duplicates(rows: list[dict]) -> list[DedupDecision]:
             else:
                 # Ten sam string SKU wystapil wielokrotnie — to nie jest domysl,
                 # tylko pewnosc, stad confidence=1.0.
+                reason = REASON_EXACT_DUPLICATE
+                if sku in merged_into:
+                    # Wiersz jest JEDNOCZESNIE powtorzeniem tego samego numeru
+                    # i wariantem z sufiksem scalonym z baza. Sama etykieta
+                    # "exact_duplicate_sku" obok `canonical_sku` wskazujacego na
+                    # INNY numer czytalaby sie jak sprzecznosc, wiec nazywamy
+                    # oba fakty naraz.
+                    reason = f"{REASON_EXACT_DUPLICATE} + suffix_variant scalony z {canonical_sku}"
                 decisions.append(
                     DedupDecision(
                         source_row=row["source_row"],
                         sku=sku,
                         canonical_sku=canonical_sku,
                         is_canonical=False,
-                        reason="exact_duplicate_sku",
+                        reason=reason,
                         confidence=1.0,
                     )
                 )
