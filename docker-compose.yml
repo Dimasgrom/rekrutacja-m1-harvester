@@ -22,7 +22,8 @@ services:
     volumes:
       - ./dane:/app/dane:ro
     ports:
-      - "8000:8000"
+      # Port hosta da sie zmienic bez edycji pliku: HARVESTER_PORT=8080 docker compose up -d
+      - "${HARVESTER_PORT:-8000}:8000"
     depends_on:
       db:
         condition: service_healthy

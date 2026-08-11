@@ -26,6 +26,10 @@ docker compose exec app harvester all
 curl "http://localhost:8000/search?q=izolacja+DNA&limit=5"
 ```
 
+Model embeddingow jest wpieczony w obraz, wiec kontener dziala bez dostepu do HuggingFace.
+Porty hosta: Postgres na `5433` (nie `5432`, zeby nie kolidowac z lokalna instalacja),
+API na `8000` — a gdyby i ten byl zajety, `HARVESTER_PORT=8080 docker compose up -d`.
+
 Testy: `.venv/bin/pytest -q` (testy jednostkowe nie potrzebuja bazy; test end-to-end
 sam sie pomija, gdy Postgres nie odpowiada).
 
