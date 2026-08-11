@@ -73,7 +73,7 @@ kart bez pary w katalogu                        2     <- NO-10500, NO-99999 (zac
 produktow w indeksie semantycznym              214
 ```
 
-Testy: 171 (158 jednostkowych + 13 end-to-end na zywej bazie).
+Testy: 197 (177 jednostkowych + 20 end-to-end na zywej bazie).
 
 ---
 
@@ -91,26 +91,51 @@ i pomylenie tych dwoch rzeczy w katalogu dystrybutora jest kosztowne.
 Jest 15 wariantow zapisu: `50 szt`, `50szt`, `50 szt.`, `x50`, `50-pack`, `50 rxn`,
 `50 reactions`, `50 test.`, `50 kg`, `50 l`, `50 g`, `50 ml`, `50 op`, `50 -`, `50`.
 
-Kuszace jest zmapowanie jednostek na slownik (`rxn` = `reactions` = reakcje, `szt` = sztuki).
-**Zrobilem to inaczej, bo dane na to nie pozwalaja.** Wystarczy spojrzec:
+Pierwsze, co rzuca sie w oczy, to jednostki bez sensu:
 
 | produkt | opakowanie w zrodle |
 |---|---|
 | Probowki PCR 0.2ml | `50 kg` |
 | Plytki 96-dolkowe | `100 l` |
-| Termocykler PCR | `10 op` |
 
-Probowki nie wazą 50 kg, a plytek nie sprzedaje sie na litry. Jednostka w tej kolumnie jest
-**szumem wygenerowanym niezaleznie od produktu** — jedyna informacja, ktora niesie ta kolumna,
-to **liczba**. Dlatego rozbijam ja na `pack_size` (INT, uzywalne w filtrach i porownaniach)
-oraz `pack_unit_raw` (TEXT, zachowany bez interpretacji). Nie zgaduje jednostki i nie udaje,
-ze `50 rxn` i `50 kg` opisuja to samo, bo nie wiem tego.
+Probowki nie waza 50 kg. Latwo z tego wyciagnac wniosek, ze jednostka jest szumem i nalezy
+ja zignorowac — **i ten wniosek jest bledny**. Policzenie rozkladu jednostek wzgledem
+kategorii pokazuje strukture:
 
-Gdyby to byly prawdziwe dane od klienta, to jest pierwsze pytanie, ktore bym zadal przed
-napisaniem tego parsera — i drugi powod, dla ktorego surowa wartosc zostaje w bazie.
+| kategoria | jednostki wystepujace w zrodle |
+|---|---|
+| Odczynniki PCR | `szt` `x` `rxn` `reactions` `pack` `test.` — **ani razu masa/objetosc** |
+| Izolacja kwasow nukleinowych | `szt` `x` `rxn` `reactions` `pack` `test.` — **ani razu masa/objetosc** |
+| Odczynniki chemiczne | `g` `l` `kg` `ml` `op` `szt` |
+| Aparatura pomiarowa | `kg` `op` `g` `ml` `l` `szt` |
+| Plastik laboratoryjny | `kg` `op` `szt` `ml` `g` `l` |
+
+Czyli **rodzina jednostki jest zdeterminowana kategoria**, a szumem jest dopiero wybor
+zapisu wewnatrz rodziny. To zmienia obie decyzje:
+
+**1. Rodzine liczaca normalizujemy.** Dla zestawow odczynnikow `50 szt`, `x50`, `50 rxn`,
+`50 reactions`, `50-pack` i `50 test.` to szesc zapisow **tej samej rzeczy** — liczby
+reakcji w opakowaniu. Sprowadzam je do jednego `pack_unit`, bo inaczej wielkosci opakowan
+dwoch zestawow o identycznym znaczeniu sa nieporownywalne. Mas i objetosci nie ruszam:
+`kg` i `l` to rozne wielkosci fizyczne, a ich ujednolicenie wymagaloby gestosci produktu,
+ktorej nie mam.
+
+**2. Niewiarygodnosc jednostki oceniam wzgledem kategorii, nie w prozni.** `25 l` chloroformu
+jest zapisem najzupelniej poprawnym; `50 kg` probowek nie jest. Flaga `pack_unit_implausible`
+zapala sie wiec tylko dla masy/objetosci w kategoriach, ktorych towar nie jest sprzedawany
+na wage — plastik i aparatura. Daje to 49 flag zamiast 83; **34 z nich to byly falszywe
+alarmy na odczynnikach chemicznych**. Regula, ktora oznacza poprawne dane jako podejrzane,
+jest gorsza niz jej brak.
+
+Kolumny sa trzy: `pack_size` (INT — jedyna wartosc uzywalna w filtrach), `pack_unit`
+(po normalizacji rodziny liczacej) i `pack_unit_raw` (doslownie ze zrodla, do audytu).
+
+Zastrzezenie: ocena "czego nie sprzedaje sie na wage" jest moja wiedza o dziedzinie wpisana
+w kod, a nie faktem wyczytanym z danych. Przy prawdziwym kliencie to jest pytanie do zadania,
+zanim ta regula pojdzie na produkcje.
 
 ### Kategorie
-21 wariantow zapisu (mieszanka PL/EN) + 46 pol pustych. Warianty skladaja sie w **5 kategorii
+20 wariantow zapisu (mieszanka PL/EN) + 46 pol pustych. Warianty skladaja sie w **5 kategorii
 kanonicznych**, mapowanych jawnym slownikiem w `normalize.CATEGORY_MAP`:
 
 | kanoniczna | warianty w zrodle |
@@ -121,7 +146,7 @@ kanonicznych**, mapowanych jawnym slownikiem w `normalize.CATEGORY_MAP`:
 | Aparatura pomiarowa | Measuring Equipment, Pomiary, Aparatura pomiarowa, Sprzet pomiarowy |
 | Izolacja kwasow nukleinowych | Nucleic Acid Isolation, Izolacja kwasow nukleinowych, izolacja DNA/RNA, Izolacja DNA |
 
-Slownik jest **reczny i to jest swiadome**: 21 pozycji to praca na kwadrans, a wynik jest
+Slownik jest **reczny i to jest swiadome**: 20 pozycji to praca na kwadrans, a wynik jest
 w 100% przewidywalny. Klasteryzacja po embeddingach byla by tu efektowna i gorsza — nikt nie
 umialby powiedziec, dlaczego "Sprzet jednorazowy" wpadl akurat do plastikow.
 
@@ -300,33 +325,52 @@ Kazdy wynik dostaje **zdanie po polsku zlozone z sygnalow, ktore realnie zadzial
 $ harvester search "odczynniki do reakcji PCR" --limit 2
 
 1. NO-10064  Mix do PCR 2x
-   producent: NovaGen Labs | kategoria: Odczynniki PCR | opakowanie: 50 | cena: 3255.00 PLN
+   producent: NovaGen Labs | kategoria: Odczynniki PCR | opakowanie: 50 szt | cena: 3255.00 PLN
    score 0.766  match: semantic
       Podobienstwo semantyczne 0.69; wspolne slowa: odczynniki, reakcji, pcr;
       opis wzbogacony ze snapshotu producenta.
 
-2. ME-10104  Bufor PCR 10x
-   producent: MedioScience | kategoria: Odczynniki PCR | opakowanie: 50 | cena: 4050.00 PLN
-   score 0.626  match: semantic
-      Podobienstwo semantyczne 0.66; wspolne slowa: odczynniki, pcr.
+2. NO-10091  Master Mix do RT-PCR
+   producent: NovaGen Labs | kategoria: Odczynniki PCR | opakowanie: 50 szt | cena: 1783.00 PLN
+   score 0.705  match: semantic
+      Podobienstwo semantyczne 0.61; wspolne slowa: odczynniki, reakcji, pcr;
+      opis wzbogacony ze snapshotu producenta.
 ```
 
-### Pula kandydatow — blad, ktory wyszedl dopiero na danych
-Pierwsza wersja pobierala z bazy dokladnie tyle pozycji, ile wynosil `limit`, i dopiero na nich
-liczyla score hybrydowy. To bylo **zle**, bo rescoring moze tylko przestawic to, co dostal —
-a pgvector sortuje wylacznie po cosinusie.
+### Dwa bledy, ktore wyszly dopiero na danych
 
-Wyszlo to na zapytaniu `probowki` z filtrem `--manufacturer BioPrime`. Sam cosinus stawia
-"Koncowki do pipet 1000ul" **przed** "Probowki Eppendorf 1.5ml" (jednowyrazowe zapytanie daje
-slaby wektor), wiec przy `--limit 2` wlasciwe probowki nie trafialy nawet do rescoringu
-i uzytkownik dostawal koncowki do pipet oraz izopropanol.
+**Pula kandydatow.** Pierwsza wersja pobierala z bazy dokladnie tyle pozycji, ile wynosil
+`limit`, i dopiero na nich liczyla score hybrydowy. To bylo zle, bo rescoring moze tylko
+przestawic to, co dostal — a pgvector sortuje wylacznie po cosinusie. Wyszlo na zapytaniu
+`probowki` z filtrem `--manufacturer BioPrime`: sam cosinus stawia "Koncowki do pipet 1000ul"
+**przed** "Probowki Eppendorf 1.5ml" (jednowyrazowe zapytanie daje slaby wektor), wiec przy
+`--limit 2` wlasciwe probowki nie trafialy nawet do rescoringu.
 
-Poprawka: baza zwraca `max(limit × 10, 50)` kandydatow, score hybrydowy przelicza cala pule,
-i dopiero potem tniemy do `limit`. Po poprawce te samo zapytanie zwraca na dwoch pierwszych
-miejscach `Probowki Eppendorf 1.5ml` i `Probowki wirowkowe 50ml`.
+Pierwsza poprawka — `max(limit × 10, 50)` kandydatow — okazala sie **niepelna**: przy
+domyslnym `limit=10` daje to 100 pozycji, a katalog ma 214 kanonicznych, wiec zapytanie
+`dNTP` nadal gubilo jeden z pieciu produktow "dNTP Mix 10mM". Ostatecznie: ponizej progu
+`FULL_RESCORE_MAX` nie obcinamy w ogole i przeliczamy caly zbior po filtrach. Przy tej
+skali katalogu pelny rescoring kosztuje ulamek sekundy, a obcinanie kosztuje trafnosc.
 
 Przy okazji to najlepszy dowod, ze skladowa leksykalna zarabia na swoje miejsce: cosinus sam
-z siebie mial tu racje dopiero na trzecim miejscu.
+z siebie mial w przypadku `probowki` racje dopiero na trzecim miejscu.
+
+**Cztery numery katalogowe nieosiagalne z wyszukiwarki.** Wzorzec rozpoznajacy zapytanie
+"wygladajace jak SKU" wymagal dokladnie 5 znakow po prefiksie — a wszystkie cztery warianty
+z sufiksem z rozdzialu 2 (`PO-10093A`, `CH-10248A`, `BI-10220-1`, `BI-10282-1`) maja 6 lub
+wiecej. Nie przechodzily wiec do zadnej sciezki SKU, a sciezka semantyczna filtruje po
+`is_canonical` — i te cztery numery sa niekanoniczne. Efekt: zapytanie `PO-10093A` zwracalo
+"Pipeta automatyczna 100-1000ul" zamiast Master Mixu.
+
+Przyczyna byla strukturalna: `dedup` i `search` mialy **dwie niezalezne definicje** tego, co
+jest numerem katalogowym, i sie rozjechaly. Teraz ksztalt sufiksu jest jedna stala
+(`dedup.SKU_SUFFIX_SHAPE`), ktora `search` importuje. Ta sama klasa bledu dotyczyla
+wielkosci liter: `NO-103l6` dzialalo, ale `no-103l6` i `NO-103L6` juz nie — bo mapa znakow
+mylonych rozrozniala wielkosc liter, choc czesc numeryczna sklada sie z samych cyfr, wiec
+litera jest tam zawsze bledem, a jej wielkosc nie niesie informacji.
+
+Regresja pilnujaca tego jest teraz w testach: **kazdy** numer katalogowy z bazy musi byc
+osiagalny sciezka SKU i zwracac samego siebie.
 
 Rownolegle `signals` zwraca skladowe liczbowo (`cosine`, `lexical`, `enrichment`,
 `matched_tokens`, `weights`), zeby wynik dal sie audytowac programowo, a nie tylko przeczytac.
@@ -348,7 +392,7 @@ darmowe i nie potrafi zmyslic powodu, ktory nie zaszedl.
 ## Zalozenia — zbiorczo
 
 1. `zl`, `PLN` i brak waluty to ta sama waluta (PLN).
-2. Jednostka w `opakowanie` jest niewiarygodna; uzywalna jest tylko liczba.
+2. Rodzina jednostki wynika z kategorii; szumem jest zapis wewnatrz rodziny.
 3. Nazwa produktu jednoznacznie wskazuje kategorie (zweryfikowane: 45 nazw, 0 konfliktow).
 4. Numer katalogowy jest jedynym stabilnym identyfikatorem produktu; nazwy sie roznia.
 5. CSV to zrodlo prawdy dla danych handlowych, snapshot producenta — dla opisu technicznego.
