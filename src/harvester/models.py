@@ -45,7 +45,11 @@ class Product(Base):
     #: mapped | inferred_from_name | unknown
     category_source: Mapped[str] = mapped_column(String(24))
     pack_size: Mapped[int | None] = mapped_column(Integer)
+    #: jednostka doslownie ze zrodla (audyt)
     pack_unit_raw: Mapped[str | None] = mapped_column(String(24))
+    #: jednostka po sprowadzeniu rodziny liczacej do wspolnego zapisu; masy
+    #: i objetosci zostaja bez zmian (patrz normalize.canonical_unit)
+    pack_unit: Mapped[str | None] = mapped_column(String(24))
     price_pln: Mapped[Decimal | None] = mapped_column(Numeric(10, 2))
     attributes: Mapped[dict] = mapped_column(JSONB, default=dict)
     #: ostrzezenia normalizatora, np. ["price_missing", "pack_unit_implausible"]

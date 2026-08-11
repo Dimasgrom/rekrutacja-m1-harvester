@@ -9,7 +9,6 @@ testowac bez Postgresa.
 from __future__ import annotations
 
 import csv
-import re
 from collections import defaultdict
 from pathlib import Path
 from typing import Any
@@ -32,10 +31,6 @@ SOURCE_FIELDS: tuple[str, ...] = (
     "cena",
     "atrybuty_dodatkowe",
 )
-
-#: SKU "czyste", bez sufiksu wariantu. Wszystko poza tym wzorcem (PO-10093A, BI-10220-1)
-#: to near-duplicate, ktory dedup albo scala z baza, albo zostawia jako osobny produkt.
-_BASE_SKU_RE = re.compile(r"^[A-Z]{2}-\d{5}$")
 
 _MANUFACTURER_SOURCE = "novagen_snapshot"
 
@@ -161,11 +156,18 @@ def ingest_catalog(session: Session) -> dict[str, Any]:
     normalize.infer_missing_categories(rows)
 
     # Notatke o kategorii dopisujemy dopiero po inferencji, zeby opisywala stan koncowy.
+    # Tu tez, a nie w `parse_pack`, ocieniamy wiarygodnosc jednostki opakowania:
+    # ta ocena wymaga kategorii, bo `25 l` jest poprawne dla chloroformu i bezsensowne
+    # dla probowek. Wczesniejsza wersja flagowala kazde kg/g/l/ml niezaleznie od
+    # produktu i produkowala 34 falszywe alarmy na odczynnikach chemicznych.
     for row in rows:
         if row["category_source"] == "inferred_from_name":
             row["notes"].append("category_inferred_from_name")
         elif row["category"] is None:
             row["notes"].append("category_unknown")
+
+        row["pack_unit"] = normalize.canonical_unit(row["pack_unit_raw"])
+        row["notes"].extend(normalize.pack_unit_note(row["pack_unit_raw"], row["category"]))
 
     _apply_dedup_decisions(rows)
 
@@ -185,6 +187,7 @@ def ingest_catalog(session: Session) -> dict[str, Any]:
             category_source=row["category_source"],
             pack_size=row["pack_size"],
             pack_unit_raw=row["pack_unit_raw"],
+            pack_unit=row["pack_unit"],
             price_pln=row["price_pln"],
             attributes=row["attributes"],
             notes=row["notes"],
@@ -211,13 +214,15 @@ def ingest_catalog(session: Session) -> dict[str, Any]:
 def _dedup_counters(rows: list[dict[str, Any]]) -> dict[str, int]:
     """Liczniki dedupu wyliczane ze struktury decyzji, nie z tresci uzasadnien.
 
-    - kopia oznaczona jako niekanoniczna przy tym samym SKU  -> duplikat dokladny,
-    - kopia niekanoniczna wskazujaca na INNE SKU             -> wariant z sufiksem scalony z baza,
-    - SKU z sufiksem, ktore zostalo kanoniczne               -> wariant uznany za osobny produkt.
+    Liczymy po prefiksach uzasadnien, ktore sa czescia kontraktu `dedup` — a nie po
+    ksztalcie numeru katalogowego. Poprzednia wersja uznawala za "wariant z sufiksem"
+    kazde SKU niepasujace do `^[A-Z]{2}-\\d{5}$`, wiec zwykla literowka w numerze
+    w pliku zrodlowym raportowala sie jako decyzja deduplikacyjna, ktorej nie bylo.
     """
-    exact = sum(1 for r in rows if not r["is_canonical"] and r["sku"] == r["canonical_sku"])
-    merged = sum(1 for r in rows if not r["is_canonical"] and r["sku"] != r["canonical_sku"])
-    kept = sum(1 for r in rows if r["is_canonical"] and not _BASE_SKU_RE.match(r["sku"]))
+    reasons = [r["dedup_reason"] or "" for r in rows]
+    exact = sum(1 for reason in reasons if reason.startswith(dedup.REASON_EXACT_DUPLICATE))
+    merged = sum(1 for reason in reasons if reason.startswith(dedup.REASON_SUFFIX_MERGED))
+    kept = sum(1 for reason in reasons if reason.startswith(dedup.REASON_SUFFIX_KEPT))
     return {
         "canonical": sum(1 for r in rows if r["is_canonical"]),
         "exact_duplicates": exact,
@@ -355,6 +360,7 @@ def build_report(session: Session) -> dict[str, Any]:
             "sku": p.sku,
             "canonical_sku": p.canonical_sku,
             "is_canonical": p.is_canonical,
+            "dedup_reason": p.dedup_reason,
             "category": p.category,
             "category_source": p.category_source,
             "price_pln": p.price_pln,

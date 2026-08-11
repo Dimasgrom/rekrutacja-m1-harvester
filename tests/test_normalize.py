@@ -13,11 +13,13 @@ import pytest
 from harvester.normalize import (
     CANONICAL_CATEGORIES,
     CATEGORY_MAP,
+    canonical_unit,
     clean_text,
     infer_missing_categories,
     normalize_category,
     normalize_sku,
     parse_attributes,
+    pack_unit_note,
     parse_pack,
     parse_price,
 )
@@ -112,16 +114,46 @@ def test_parse_pack_liczba_jest_zawsze_wyciagana() -> None:
     "raw, unit",
     [("50 kg", "kg"), ("100 l", "l"), ("5 g", "g"), ("250 ml", "ml")],
 )
-def test_parse_pack_flaguje_jednostki_fizyczne(raw: str, unit: str) -> None:
-    """`Probowki PCR 0.2ml` maja w zrodle `50 kg` — jednostka jest szumem.
+def test_parse_pack_nie_ocenia_jednostki_bez_kategorii(raw: str, unit: str) -> None:
+    """Sam parser nie wie, czy jednostka jest sensowna — ocena wymaga kategorii.
 
-    Flagujemy ja notatka, ale zostawiamy doslownie: podmiana na zgadnieta
-    jednostke udawalaby wiedze, ktorej w danych nie ma.
+    `25 l` chloroformu jest poprawne, `50 kg` probowek nie. Ta sama jednostka,
+    dwie rozne oceny, wiec `parse_pack` zostawia ja bez komentarza.
     """
     size, got_unit, notes = parse_pack(raw)
     assert got_unit == unit
-    assert f"pack_unit_implausible: {unit}" in notes
     assert size is not None
+    assert not any(note.startswith("pack_unit_implausible") for note in notes)
+
+
+@pytest.mark.parametrize(
+    "unit, kategoria, flagowane",
+    [
+        ("l", "Odczynniki chemiczne", False),
+        ("kg", "Odczynniki chemiczne", False),
+        ("kg", "Plastik laboratoryjny", True),
+        ("ml", "Aparatura pomiarowa", True),
+        ("szt", "Plastik laboratoryjny", False),
+        ("op", "Aparatura pomiarowa", False),
+        ("kg", None, False),
+    ],
+)
+def test_pack_unit_note_patrzy_na_kategorie(unit: str, kategoria: str | None, flagowane: bool) -> None:
+    notes = pack_unit_note(unit, kategoria)
+    assert bool(notes) is flagowane
+
+
+@pytest.mark.parametrize("unit", ["szt", "szt.", "x", "pack", "rxn", "reactions", "test", "test."])
+def test_canonical_unit_scala_rodzine_liczaca(unit: str) -> None:
+    """Szesc zapisow tej samej rzeczy — bez tego wielkosci opakowan sa nieporownywalne."""
+    assert canonical_unit(unit) == "szt"
+
+
+@pytest.mark.parametrize("unit", ["kg", "g", "l", "ml"])
+def test_canonical_unit_nie_rusza_mas_i_objetosci(unit: str) -> None:
+    """`kg` i `l` to rozne wielkosci fizyczne — sprowadzenie ich do wspolnej postaci
+    wymagaloby gestosci produktu, ktorej nie mamy."""
+    assert canonical_unit(unit) == unit
 
 
 @pytest.mark.parametrize("raw", ["50 -", "50"], ids=["kreska", "sama liczba"])

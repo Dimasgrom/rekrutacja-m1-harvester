@@ -151,11 +151,80 @@ _PACK_RE = re.compile(
     re.IGNORECASE,
 )
 
-#: Jednostki masy/objetosci. W tym zbiorze wystepuja na towarach ewidentnie
-#: liczonych na sztuki ("Probowki PCR 0.2ml" ma opakowanie `50 kg`, "Plytki
-#: 96-dolkowe" maja `100 l`), wiec sama liczba jest wiarygodna, a jednostka nie.
-#: Flagujemy je notatka, ale NIE podmieniamy na zgadywana jednostke.
+# --- rodziny jednostek ------------------------------------------------------
+# Rozklad jednostek wzgledem kategorii nie jest przypadkowy (policzone na calej
+# probce, po uzupelnieniu pustych kategorii):
+#
+#   Odczynniki PCR                 40x rodzina liczaca,  0x masa/objetosc
+#   Izolacja kwasow nukleinowych   42x rodzina liczaca,  0x masa/objetosc
+#   Odczynniki chemiczne           34x masa/objetosc     (litry chloroformu — poprawnie)
+#   Aparatura pomiarowa            26x masa/objetosc     (pH-metr za "10 ml" — bezsens)
+#   Plastik laboratoryjny          23x masa/objetosc     (probowki za "50 kg" — bezsens)
+#
+# Czyli: RODZINA jednostki jest zdeterminowana kategoria, a szumem jest dopiero
+# wybor zapisu wewnatrz rodziny. To rozroznienie decyduje o obu ponizszych regulach.
+
+#: Szesc zapisow tej samej rzeczy — liczby sztuk/reakcji w opakowaniu. Wystepuja
+#: praktycznie wylacznie na zestawach odczynnikow, gdzie "50 rxn", "50 reactions",
+#: "x50", "50-pack", "50 test." i "50 szt" znacza dokladnie to samo. Te warianty
+#: MOZNA i trzeba sprowadzic do wspolnej postaci — inaczej wielkosc opakowania
+#: dwoch zestawow nie da sie porownac mimo identycznego znaczenia.
+_COUNT_UNITS = frozenset({"szt", "szt.", "x", "pack", "rxn", "reactions", "test", "test."})
+CANONICAL_COUNT_UNIT = "szt"
+
+#: Masa/objetosc. Dla odczynnikow chemicznych sa w pelni wiarygodne, dla plastiku
+#: i aparatury — nie. Sama jednostka nie wystarczy wiec do oceny; potrzebna jest
+#: kategoria, dlatego robi to `pack_unit_note`, a nie `parse_pack`.
 _PHYSICAL_UNITS = frozenset({"kg", "g", "l", "ml"})
+
+#: "op" = opakowanie. Nic nie mowi o zawartosci, ale tez niczemu nie przeczy.
+_PACKAGE_UNITS = frozenset({"op"})
+
+#: Kategorie, ktorych towar nie jest sprzedawany na wage ani objetosc. Tylko tutaj
+#: jednostka masy/objetosci jest realnym sygnalem bledu w zrodle.
+_CATEGORIES_NOT_SOLD_BY_MASS = frozenset({"Plastik laboratoryjny", "Aparatura pomiarowa"})
+
+
+def unit_family(unit: str | None) -> str:
+    """Rodzina jednostki: count | physical | package | none | unknown."""
+    if unit is None:
+        return "none"
+    normalized = unit.strip().lower()
+    if normalized in _COUNT_UNITS:
+        return "count"
+    if normalized in _PHYSICAL_UNITS:
+        return "physical"
+    if normalized in _PACKAGE_UNITS:
+        return "package"
+    return "unknown"
+
+
+def canonical_unit(unit: str | None) -> str | None:
+    """Sprowadza rodzine liczaca do jednego zapisu; reszte zostawia bez zmian.
+
+    Normalizujemy WYLACZNIE tam, gdzie warianty sa udowodnionymi synonimami
+    (`rxn` = `reactions` = `test.` = `x` = `-pack` = `szt`). Masy i objetosci
+    nie ruszamy — `kg` i `l` to rozne wielkosci fizyczne i sprowadzenie ich do
+    wspolnej postaci wymagaloby gestosci produktu, ktorej nie mamy.
+    """
+    if unit is None:
+        return None
+    if unit_family(unit) == "count":
+        return CANONICAL_COUNT_UNIT
+    return unit.strip().lower().rstrip(".")
+
+
+def pack_unit_note(unit: str | None, category: str | None) -> list[str]:
+    """Ocena wiarygodnosci jednostki — wymaga kategorii, bo bez niej jest bledna.
+
+    Wczesniejsza wersja flagowala kazde `kg`/`g`/`l`/`ml` jako niewiarygodne.
+    Na tej probce dawalo to 83 flagi, z czego 34 na odczynnikach chemicznych,
+    gdzie 25 litrow chloroformu jest zapisem najzupelniej poprawnym. Regula,
+    ktora oznacza poprawne dane jako podejrzane, jest gorsza niz jej brak.
+    """
+    if unit_family(unit) == "physical" and category in _CATEGORIES_NOT_SOLD_BY_MASS:
+        return [f"pack_unit_implausible: {unit}"]
+    return []
 
 
 def parse_pack(raw: str | None) -> tuple[int | None, str | None, list[str]]:
@@ -195,8 +264,9 @@ def parse_pack(raw: str | None) -> tuple[int | None, str | None, list[str]]:
         # `50 -` i `50`: liczba bez jednostki. To nie blad parsowania, tylko
         # brak informacji — odnotowujemy, bo raport ma to pokazac.
         notes.append("pack_unit_absent")
-    elif unit.lower() in _PHYSICAL_UNITS:
-        notes.append(f"pack_unit_implausible: {unit}")
+    # Wiarygodnosci jednostki NIE oceniamy tutaj: ta ocena wymaga kategorii
+    # produktu, ktora na tym etapie bywa jeszcze pusta. Robi to `pack_unit_note`,
+    # wolane z `ingest` juz po uzupelnieniu kategorii.
 
     return size, unit, notes
 
